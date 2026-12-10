@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Apple Music Library Sync",
-  "version": "0.1.2",
-  "description": "Export and import your Apple Music library from music.apple.com.",
+  "version": "0.2.0",
+  "description": "Export and import your Apple Music library in JSON, URLs, CSV, Markdown, M3U8 and more.",
   "permissions": ["scripting", "tabs"],
   "host_permissions": ["https://music.apple.com/*"],
   "action": {
