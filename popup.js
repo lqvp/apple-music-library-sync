@@ -346,18 +346,42 @@
   const checkAppleMusicTabStatus = async () => {
     try {
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (isAppleMusicTab(activeTab)) {
+      let targetTab = isAppleMusicTab(activeTab) ? activeTab : null;
+      if (targetTab) {
         tabStatusDot.classList.add("is-connected");
         tabStatusText.textContent = "MUSIC.APPLE.COM / CONNECTED";
-        return;
-      }
-      const anyTabs = await chrome.tabs.query({ url: "https://music.apple.com/*" });
-      if (anyTabs.length) {
-        tabStatusDot.classList.add("is-connected");
-        tabStatusText.textContent = "MUSIC.APPLE.COM / BACKGROUND TAB";
       } else {
-        tabStatusDot.classList.remove("is-connected");
-        tabStatusText.textContent = "MUSIC.APPLE.COM / AUTO-OPEN";
+        const anyTabs = await chrome.tabs.query({ url: "https://music.apple.com/*" });
+        if (anyTabs.length) {
+          targetTab = anyTabs[0];
+          tabStatusDot.classList.add("is-connected");
+          tabStatusText.textContent = "MUSIC.APPLE.COM / BACKGROUND TAB";
+        } else {
+          tabStatusDot.classList.remove("is-connected");
+          tabStatusText.textContent = "MUSIC.APPLE.COM / AUTO-OPEN";
+          return;
+        }
+      }
+
+      // Restore cached library payload or detect running job from the Apple Music tab
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        func: () => {
+          if (window.AppleMusicLibraryTransfer?.getState) {
+            return window.AppleMusicLibraryTransfer.getState();
+          }
+          return { ok: true, runningTask: null, payload: window.__appleMusicLibraryCache || null };
+        },
+        world: "MAIN",
+      });
+      const state = results?.[0]?.result;
+      if (state?.payload) {
+        cachedPayload = state.payload;
+        syncControlStates();
+        setStatus("前回取得したキャッシュをタブから復元しました。形式を変えて即保存・コピーできます。", "done", "CACHED");
+      }
+      if (state?.runningTask) {
+        setStatus(`Apple Musicタブで ${state.runningTask} が進行中です。タブ右下の進捗を確認してください。`, "running");
       }
     } catch (_) {
       tabStatusText.textContent = "PREVIEW MODE";
@@ -397,7 +421,7 @@
 
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ["page-bridge.js"],
+      files: ["exporters.js", "page-bridge.js"],
       world: "MAIN",
     });
 
@@ -431,60 +455,100 @@
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
-  const ensureLibraryFetched = async (forceRefetch = false) => {
-    const options = getExportOptions();
-    if (!options.categories.length) {
-      throw new Error("取り出すカテゴリを1つ以上選択してください。");
-    }
-    if (!forceRefetch && cacheCoversSelection(options)) {
-      return cachedPayload;
-    }
-    setStatus(
-      "Apple Musicから取得中…\n進行状況は Apple Music タブ右下にも表示されます。",
-      "running"
-    );
-    const result = await runBridge("export", {
-      categories: options.categories,
-      includePlaylistTracks: options.includePlaylistTracks,
-    });
-    cachedPayload = result.payload;
-    syncControlStates();
-    return cachedPayload;
-  };
-
   const executeExport = async ({ mode, forceRefetch = false }) => {
     if (busy) return;
+    const options = getExportOptions();
+    if (!options.categories.length) {
+      setStatus("Export失敗: 取り出すカテゴリを1つ以上選択してください。", "error");
+      return;
+    }
+
     setBusy(true);
     try {
-      const payload = await ensureLibraryFetched(forceRefetch);
-      const options = getExportOptions();
-      const built = Exporters.buildExportArtifacts(payload, options);
-      renderExportPreview();
+      const useCache = !forceRefetch && cacheCoversSelection(options);
 
-      if (mode === "copy") {
-        const joined =
-          built.files.length === 1
-            ? built.files[0].content
-            : built.files
-                .map((f) => `### ${f.fileName}\n${f.content}`)
-                .join("\n");
-        await navigator.clipboard.writeText(joined);
-        popButton(exportCopyBtn);
-        setStatus(
-          `クリップボードにコピーしました（${built.totalItems}件 / ${options.format.toUpperCase()}）`,
-          "done",
-          "COPIED"
-        );
-      } else {
-        for (let i = 0; i < built.files.length; i += 1) {
-          const f = built.files[i];
-          triggerDownload(f.fileName, f.content, f.mimeType);
-          if (i < built.files.length - 1) await delay(220);
+      if (useCache) {
+        const built = Exporters.buildExportArtifacts(cachedPayload, options);
+        renderExportPreview();
+
+        if (mode === "copy") {
+          const joined =
+            built.files.length === 1
+              ? built.files[0].content
+              : built.files.map((f) => `### ${f.fileName}\n${f.content}`).join("\n");
+          await navigator.clipboard.writeText(joined);
+          popButton(exportCopyBtn);
+          setStatus(
+            `クリップボードにコピーしました（${built.totalItems}件 / ${options.format.toUpperCase()}）`,
+            "done",
+            "COPIED"
+          );
+        } else {
+          for (let i = 0; i < built.files.length; i += 1) {
+            const f = built.files[i];
+            triggerDownload(f.fileName, f.content, f.mimeType);
+            if (i < built.files.length - 1) await delay(220);
+          }
+          popButton(exportDownloadBtn);
+          const names = built.files.map((f) => f.fileName).join("\n");
+          setStatus(
+            `Export完了（${built.files.length}ファイル / 計${built.totalItems}件）:\n${names}`,
+            "done"
+          );
         }
+        return;
+      }
+
+      // Slow path: run fetch + formatting + delivery inside the Apple Music tab
+      // so closing the extension popup mid-fetch will NOT lose downloads or copies.
+      setStatus(
+        "Apple Musicから取得中…\nポップアップを閉じてもタブ側で継続・保存されます。",
+        "running"
+      );
+      const result = await runBridge("export", {
+        ...options,
+        deliveryMode: mode,
+      });
+      cachedPayload = result.payload;
+      syncControlStates();
+
+      const delivery = result.delivery || {};
+      if (mode === "copy") {
+        if (delivery.copied) {
+          popButton(exportCopyBtn);
+          setStatus(
+            `クリップボードにコピーしました（${delivery.totalItems}件 / ${options.format.toUpperCase()}）`,
+            "done",
+            "COPIED"
+          );
+        } else {
+          // Popup is still open and has focus — try copying from popup context!
+          const built = Exporters.buildExportArtifacts(cachedPayload, options);
+          const joined =
+            built.files.length === 1
+              ? built.files[0].content
+              : built.files.map((f) => `### ${f.fileName}\n${f.content}`).join("\n");
+          try {
+            await navigator.clipboard.writeText(joined);
+            popButton(exportCopyBtn);
+            setStatus(
+              `クリップボードにコピーしました（${built.totalItems}件 / ${options.format.toUpperCase()}）`,
+              "done",
+              "COPIED"
+            );
+          } catch (_) {
+            setStatus(
+              `取得完了（${built.totalItems}件）。キャッシュ済みなので「コピー」をもう一度押すか、タブ右下のコピーボタンを使ってください。`,
+              "done",
+              "CACHED"
+            );
+          }
+        }
+      } else {
         popButton(exportDownloadBtn);
-        const names = built.files.map((f) => f.fileName).join("\n");
+        const names = (delivery.fileNames || []).join("\n");
         setStatus(
-          `Export完了（${built.files.length}ファイル / 計${built.totalItems}件）:\n${names}`,
+          `Export完了（${(delivery.fileNames || []).length}ファイル / 計${delivery.totalItems}件）:\n${names}`,
           "done"
         );
       }

@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 2;
+  const VERSION = 3;
   if (window.AppleMusicLibraryTransfer?.version === VERSION) return;
 
   const API_ORIGIN = "https://amp-api.music.apple.com";
@@ -7,6 +7,7 @@
   const ADD_BATCH_SIZE = 50;
   const ALL_CATEGORIES = ["artists", "albums", "songs", "musicVideos", "playlists"];
   let cachedTokens = null;
+  let runningTask = null;
 
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -115,11 +116,11 @@
         right: 18px;
         bottom: 18px;
         z-index: 2147483647;
-        width: 312px;
-        padding: 12px 14px 13px;
+        width: 324px;
+        padding: 12px 14px 14px;
         background: #F5F3F3;
         color: #475569;
-        border: 1px solid rgba(224, 86, 127, 0.38);
+        border: 1px solid rgba(224, 86, 127, 0.4);
         clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
         font: 12px/1.55 "Inter", "Hiragino Kaku Gothic ProN", "Noto Sans JP", -apple-system, sans-serif;
         animation: am-sync-enter 0.35s cubic-bezier(0.87, 0.05, 0.02, 0.97) both;
@@ -128,18 +129,37 @@
         #am-library-sync-status {
           background: #1A1D24;
           color: #E2E8F0;
-          border-color: rgba(245, 122, 165, 0.42);
+          border-color: rgba(245, 122, 165, 0.44);
         }
       }
       #am-library-sync-status .am-toast-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
         margin-bottom: 6px;
         font: 600 9px/1 "Avenir Next", "Futura", sans-serif;
         letter-spacing: 0.24em;
         text-transform: uppercase;
         color: #F57AA5;
+      }
+      #am-library-sync-status .am-toast-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      #am-library-sync-status .am-toast-close {
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font-size: 13px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 0 2px;
+        opacity: 0.7;
+      }
+      #am-library-sync-status .am-toast-close:hover {
+        opacity: 1;
       }
       #am-library-sync-status .am-toast-dot {
         display: inline-block;
@@ -164,6 +184,31 @@
         word-break: break-word;
         font-variant-numeric: tabular-nums;
       }
+      #am-library-sync-status .am-toast-actions {
+        display: flex;
+        gap: 6px;
+        margin-top: 9px;
+      }
+      #am-library-sync-status .am-toast-actions:empty {
+        display: none;
+      }
+      #am-library-sync-status .am-toast-btn {
+        flex: 1 1 auto;
+        padding: 6px 10px;
+        border: 1px solid #FC9FA8;
+        background: #F57AA5;
+        color: #FFFFFF;
+        font: 700 11px/1.2 "Inter", "Hiragino Kaku Gothic ProN", sans-serif;
+        cursor: pointer;
+        clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
+      }
+      #am-library-sync-status .am-toast-btn--sub {
+        background: transparent;
+        color: #F57AA5;
+      }
+      #am-library-sync-status .am-toast-btn:hover {
+        filter: brightness(1.06);
+      }
       #am-library-sync-status .am-toast-bar {
         position: absolute;
         left: 0;
@@ -187,23 +232,42 @@
     document.head.appendChild(style);
   };
 
-  const showStatus = (message, state = "running", progress = null) => {
+  const showStatus = (message, state = "running", progress = null, actions = []) => {
     ensureToastStyle();
     let element = document.getElementById("am-library-sync-status");
     if (!element) {
       element = document.createElement("div");
       element.id = "am-library-sync-status";
       element.innerHTML =
-        `<div class="am-toast-head"><span><i class="am-toast-dot"></i>LIBRARY SYNC</span><span class="am-toast-pct"></span></div>` +
+        `<div class="am-toast-head">` +
+          `<span><i class="am-toast-dot"></i>LIBRARY SYNC</span>` +
+          `<span class="am-toast-right"><span class="am-toast-pct"></span><button type="button" class="am-toast-close" aria-label="閉じる">×</button></span>` +
+        `</div>` +
         `<div class="am-toast-body"></div>` +
+        `<div class="am-toast-actions"></div>` +
         `<div class="am-toast-bar"><div class="am-toast-bar-fill"></div></div>`;
+      element.querySelector(".am-toast-close")?.addEventListener("click", () => element.remove());
       document.body.appendChild(element);
     }
     element.setAttribute("data-state", state);
     const bodyEl = element.querySelector(".am-toast-body");
     const pctEl = element.querySelector(".am-toast-pct");
     const fillEl = element.querySelector(".am-toast-bar-fill");
+    const actionsEl = element.querySelector(".am-toast-actions");
+
     if (bodyEl) bodyEl.textContent = message;
+    if (actionsEl) {
+      actionsEl.innerHTML = "";
+      for (const action of actions || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `am-toast-btn${action.secondary ? " am-toast-btn--sub" : ""}`;
+        btn.textContent = action.label;
+        btn.addEventListener("click", () => action.onClick(btn));
+        actionsEl.appendChild(btn);
+      }
+    }
+
     if (typeof progress === "number" && Number.isFinite(progress)) {
       const clamped = Math.max(0, Math.min(100, Math.round(progress)));
       if (pctEl) pctEl.textContent = `${clamped}%`;
@@ -220,8 +284,8 @@
     }
   };
 
-  const downloadJson = (filename, data) => {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+  const downloadBlob = (filename, content, mimeType = "text/plain;charset=utf-8") => {
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -230,6 +294,31 @@
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const downloadJson = (filename, data) => {
+    downloadBlob(filename, JSON.stringify(data, null, 2), "application/json;charset=utf-8");
+  };
+
+  const copyTextInPage = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        return ok;
+      } catch (_) {
+        return false;
+      }
+    }
   };
 
   const apiFetch = async (path, options = {}, retry = 0) => {
@@ -416,146 +505,252 @@
       !playlist.hasCatalog
     );
 
-  const exportLibrary = async (options = {}) => {
-    await waitForTokens();
-    const requested = Array.isArray(options?.categories) && options.categories.length
-      ? ALL_CATEGORIES.filter((cat) => options.categories.includes(cat))
-      : ALL_CATEGORIES;
-    const includePlaylistTracks = options?.includePlaylistTracks !== false;
-
-    showStatus("Apple Musicライブラリを取得しています…", "running", 2);
-
-    const artists = [];
-    const albums = [];
-    const songs = [];
-    const musicVideos = [];
-    const playlists = [];
-
-    const totalSteps = requested.length + (requested.includes("playlists") && includePlaylistTracks ? 1 : 0);
-    let completedSteps = 0;
-    const stepRange = () => {
-      const start = Math.round((completedSteps / Math.max(totalSteps, 1)) * 96) + 2;
-      const end = Math.round(((completedSteps + 1) / Math.max(totalSteps, 1)) * 96) + 2;
-      return [start, end];
-    };
-
-    if (requested.includes("artists")) {
-      await fetchPaged(
-        "/v1/me/library/artists",
-        { include: "catalog", meta: "sorts", sort: "name" },
-        (json, rows) => {
-          for (const row of rows) artists.push(exportLibraryMediaRow(row, json, "library-artists", "artists"));
-        },
-        "アーティスト",
-        stepRange()
-      );
-      completedSteps += 1;
+  const deliverArtifactsInPage = async (payload, options) => {
+    const Exporters = window.AppleMusicExporters;
+    if (!Exporters || !options?.deliveryMode) {
+      return { delivered: false, copied: false, fileNames: [], totalItems: 0 };
     }
 
-    if (requested.includes("albums")) {
-      await fetchPaged(
-        "/v1/me/library/albums",
-        { include: "catalog", meta: "sorts" },
-        (json, rows) => {
-          for (const row of rows) albums.push(exportLibraryMediaRow(row, json, "library-albums", "albums"));
-        },
-        "アルバム",
-        stepRange()
-      );
-      completedSteps += 1;
-    }
+    const built = Exporters.buildExportArtifacts(payload, options);
+    const joinedText =
+      built.files.length === 1
+        ? built.files[0].content
+        : built.files.map((f) => `### ${f.fileName}\n${f.content}`).join("\n");
 
-    if (requested.includes("songs")) {
-      await fetchPaged(
-        "/v1/me/library/songs",
-        { include: "catalog", meta: "sorts" },
-        (json, rows) => {
-          for (const row of rows) songs.push(exportLibraryMediaRow(row, json, "library-songs", "songs"));
-        },
-        "曲",
-        stepRange()
-      );
-      completedSteps += 1;
-    }
-
-    if (requested.includes("musicVideos")) {
-      await fetchPaged(
-        "/v1/me/library/music-videos",
-        { include: "catalog", meta: "sorts" },
-        (json, rows) => {
-          for (const row of rows) musicVideos.push(exportLibraryMediaRow(row, json, "library-music-videos", "music-videos"));
-        },
-        "ミュージックビデオ",
-        stepRange()
-      );
-      completedSteps += 1;
-    }
-
-    if (requested.includes("playlists")) {
-      await fetchPaged(
-        "/v1/me/library/playlists",
-        { include: "catalog", meta: "sorts", sort: "name" },
-        (json, rows) => {
-          for (const row of rows) playlists.push(exportPlaylistRow(row, json));
-        },
-        "プレイリスト",
-        stepRange()
-      );
-      completedSteps += 1;
-
-      if (includePlaylistTracks && playlists.length) {
-        const [trackStart, trackEnd] = stepRange();
-        let finishedPlaylists = 0;
-        await mapLimit(playlists, 3, async (playlist) => {
-          const tracks = [];
-          try {
-            await fetchPaged(
-              `/v1/me/library/playlists/${encodeURIComponent(playlist.libraryId)}/tracks`,
-              { include: "catalog" },
-              (json, rows) => {
-                for (const row of rows) tracks.push(exportPlaylistTrack(row, json, tracks.length));
-              },
-              `プレイリスト曲 ${finishedPlaylists + 1}/${playlists.length}`,
-              [
-                trackStart + ((trackEnd - trackStart) * finishedPlaylists) / playlists.length,
-                trackStart + ((trackEnd - trackStart) * (finishedPlaylists + 1)) / playlists.length,
-              ]
-            );
-          } catch (error) {
-            playlist.trackExportError = error.message;
-          }
-          playlist.tracks = tracks;
-          finishedPlaylists += 1;
-        });
+    const triggerAllDownloads = async () => {
+      for (let i = 0; i < built.files.length; i += 1) {
+        const f = built.files[i];
+        downloadBlob(f.fileName, f.content, f.mimeType);
+        if (i < built.files.length - 1) await delay(220);
       }
-    }
-
-    const exportedAt = new Date().toISOString();
-    const payload = {
-      format: "apple-music-library-export",
-      version: VERSION,
-      exportedAt,
-      storefront: location.pathname.split("/").filter(Boolean)[0] || "jp",
-      fetchedCategories: requested,
-      includePlaylistTracks,
-      counts: {
-        artists: artists.length,
-        albums: albums.length,
-        songs: songs.length,
-        musicVideos: musicVideos.length,
-        playlists: playlists.length,
-        playlistTracks: playlists.reduce((total, playlist) => total + playlist.tracks.length, 0),
-      },
-      artists,
-      albums,
-      songs,
-      musicVideos,
-      playlists,
     };
 
-    const summaryText = requested.map((cat) => `${cat}: ${payload.counts[cat]}`).join(" / ");
-    showStatus(`取得完了\n${summaryText}`, "done", 100);
-    return { ok: true, payload };
+    const toastActions = [
+      {
+        label: "クリップボードにコピー",
+        onClick: async (btn) => {
+          const ok = await copyTextInPage(joinedText);
+          btn.textContent = ok ? "コピーしました ✓" : "コピー失敗";
+        },
+      },
+      {
+        label: "ファイル保存",
+        secondary: true,
+        onClick: async (btn) => {
+          await triggerAllDownloads();
+          btn.textContent = "保存しました ✓";
+        },
+      },
+    ];
+
+    if (options.deliveryMode === "download") {
+      await triggerAllDownloads();
+      showStatus(
+        `保存完了（${built.files.length}ファイル / 計${built.totalItems}件）\nポップアップを閉じていても保存済みです。`,
+        "done",
+        100,
+        toastActions
+      );
+      return {
+        delivered: true,
+        copied: false,
+        needsManualCopy: false,
+        fileNames: built.files.map((f) => f.fileName),
+        totalItems: built.totalItems,
+      };
+    }
+
+    if (options.deliveryMode === "copy") {
+      const copied = await copyTextInPage(joinedText);
+      if (copied) {
+        showStatus(
+          `クリップボードにコピーしました（${built.totalItems}件 / ${(options.format || "txt").toUpperCase()}）`,
+          "done",
+          100,
+          toastActions
+        );
+      } else {
+        showStatus(
+          `取得完了（${built.totalItems}件）\n自動コピーがブラウザに制限されたため、下のボタンからコピーしてください。`,
+          "done",
+          100,
+          toastActions
+        );
+      }
+      return {
+        delivered: copied,
+        copied,
+        needsManualCopy: !copied,
+        fileNames: built.files.map((f) => f.fileName),
+        totalItems: built.totalItems,
+      };
+    }
+
+    return {
+      delivered: false,
+      copied: false,
+      needsManualCopy: false,
+      fileNames: built.files.map((f) => f.fileName),
+      totalItems: built.totalItems,
+    };
+  };
+
+  const exportLibrary = async (options = {}) => {
+    if (runningTask) {
+      throw new Error("別の同期処理が進行中です。Apple Musicタブ右下の進捗が完了するまでお待ちください。");
+    }
+
+    runningTask = "export";
+    try {
+      await waitForTokens();
+      const requested = Array.isArray(options?.categories) && options.categories.length
+        ? ALL_CATEGORIES.filter((cat) => options.categories.includes(cat))
+        : ALL_CATEGORIES;
+      const includePlaylistTracks = options?.includePlaylistTracks !== false;
+
+      showStatus("Apple Musicライブラリを取得しています…\n（ポップアップを閉じても処理は継続されます）", "running", 2);
+
+      const artists = [];
+      const albums = [];
+      const songs = [];
+      const musicVideos = [];
+      const playlists = [];
+
+      const totalSteps = requested.length + (requested.includes("playlists") && includePlaylistTracks ? 1 : 0);
+      let completedSteps = 0;
+      const stepRange = () => {
+        const start = Math.round((completedSteps / Math.max(totalSteps, 1)) * 96) + 2;
+        const end = Math.round(((completedSteps + 1) / Math.max(totalSteps, 1)) * 96) + 2;
+        return [start, end];
+      };
+
+      if (requested.includes("artists")) {
+        await fetchPaged(
+          "/v1/me/library/artists",
+          { include: "catalog", meta: "sorts", sort: "name" },
+          (json, rows) => {
+            for (const row of rows) artists.push(exportLibraryMediaRow(row, json, "library-artists", "artists"));
+          },
+          "アーティスト",
+          stepRange()
+        );
+        completedSteps += 1;
+      }
+
+      if (requested.includes("albums")) {
+        await fetchPaged(
+          "/v1/me/library/albums",
+          { include: "catalog", meta: "sorts" },
+          (json, rows) => {
+            for (const row of rows) albums.push(exportLibraryMediaRow(row, json, "library-albums", "albums"));
+          },
+          "アルバム",
+          stepRange()
+        );
+        completedSteps += 1;
+      }
+
+      if (requested.includes("songs")) {
+        await fetchPaged(
+          "/v1/me/library/songs",
+          { include: "catalog", meta: "sorts" },
+          (json, rows) => {
+            for (const row of rows) songs.push(exportLibraryMediaRow(row, json, "library-songs", "songs"));
+          },
+          "曲",
+          stepRange()
+        );
+        completedSteps += 1;
+      }
+
+      if (requested.includes("musicVideos")) {
+        await fetchPaged(
+          "/v1/me/library/music-videos",
+          { include: "catalog", meta: "sorts" },
+          (json, rows) => {
+            for (const row of rows) musicVideos.push(exportLibraryMediaRow(row, json, "library-music-videos", "music-videos"));
+          },
+          "ミュージックビデオ",
+          stepRange()
+        );
+        completedSteps += 1;
+      }
+
+      if (requested.includes("playlists")) {
+        await fetchPaged(
+          "/v1/me/library/playlists",
+          { include: "catalog", meta: "sorts", sort: "name" },
+          (json, rows) => {
+            for (const row of rows) playlists.push(exportPlaylistRow(row, json));
+          },
+          "プレイリスト",
+          stepRange()
+        );
+        completedSteps += 1;
+
+        if (includePlaylistTracks && playlists.length) {
+          const [trackStart, trackEnd] = stepRange();
+          let finishedPlaylists = 0;
+          await mapLimit(playlists, 3, async (playlist) => {
+            const tracks = [];
+            try {
+              await fetchPaged(
+                `/v1/me/library/playlists/${encodeURIComponent(playlist.libraryId)}/tracks`,
+                { include: "catalog" },
+                (json, rows) => {
+                  for (const row of rows) tracks.push(exportPlaylistTrack(row, json, tracks.length));
+                },
+                `プレイリスト曲 ${finishedPlaylists + 1}/${playlists.length}`,
+                [
+                  trackStart + ((trackEnd - trackStart) * finishedPlaylists) / playlists.length,
+                  trackStart + ((trackEnd - trackStart) * (finishedPlaylists + 1)) / playlists.length,
+                ]
+              );
+            } catch (error) {
+              playlist.trackExportError = error.message;
+            }
+            playlist.tracks = tracks;
+            finishedPlaylists += 1;
+          });
+        }
+      }
+
+      const exportedAt = new Date().toISOString();
+      const payload = {
+        format: "apple-music-library-export",
+        version: VERSION,
+        exportedAt,
+        storefront: location.pathname.split("/").filter(Boolean)[0] || "jp",
+        fetchedCategories: requested,
+        includePlaylistTracks,
+        counts: {
+          artists: artists.length,
+          albums: albums.length,
+          songs: songs.length,
+          musicVideos: musicVideos.length,
+          playlists: playlists.length,
+          playlistTracks: playlists.reduce((total, playlist) => total + playlist.tracks.length, 0),
+        },
+        artists,
+        albums,
+        songs,
+        musicVideos,
+        playlists,
+      };
+
+      // Persist cache in tab memory so reopening the popup restores it immediately
+      window.__appleMusicLibraryCache = payload;
+
+      const delivery = await deliverArtifactsInPage(payload, options);
+      if (!options?.deliveryMode) {
+        const summaryText = requested.map((cat) => `${cat}: ${payload.counts[cat]}`).join(" / ");
+        showStatus(`取得完了\n${summaryText}`, "done", 100);
+      }
+
+      return { ok: true, payload, delivery };
+    } finally {
+      runningTask = null;
+    }
   };
 
   const addChunk = async (type, ids, report, reportKey) => {
@@ -673,125 +868,142 @@
   };
 
   const importLibrary = async (request) => {
-    const payload = request?.payload || request;
-    const options = request?.options || {};
-    const targetCategories = Array.isArray(options.categories) && options.categories.length
-      ? options.categories
-      : ["songs", "albums", "musicVideos", "playlists"];
-
-    if (!payload || payload.format !== "apple-music-library-export") {
-      throw new Error("apple-music-library-export形式のデータではありません。");
+    if (runningTask) {
+      throw new Error("別の同期処理が進行中です。完了までお待ちください。");
     }
 
-    await waitForTokens();
-    const report = {
-      format: "apple-music-library-import-report",
-      version: VERSION,
-      importedAt: null,
-      songs: { input: 0, added: 0, failed: 0 },
-      albums: { input: 0, added: 0, failed: 0 },
-      musicVideos: { input: 0, added: 0, failed: 0 },
-      catalogPlaylists: { input: 0, added: 0, failed: 0 },
-      playlists: { input: 0, created: 0, skippedExisting: 0, failed: 0 },
-      skippedNoCatalogId: {
-        songs: 0,
-        albums: 0,
-        musicVideos: 0,
-        playlistTracks: 0,
-      },
-      playlistResults: [],
-      errors: [],
-    };
+    runningTask = "import";
+    try {
+      const payload = request?.payload || request;
+      const options = request?.options || {};
+      const targetCategories = Array.isArray(options.categories) && options.categories.length
+        ? options.categories
+        : ["songs", "albums", "musicVideos", "playlists"];
 
-    if (targetCategories.includes("songs")) {
-      const songIds = unique((payload.songs || []).map((song) => song.catalogId));
-      report.songs.input = songIds.length;
-      report.skippedNoCatalogId.songs = (payload.songs || []).length - songIds.length;
-      await addCatalogItems("songs", songIds, report, "曲", "songs");
-    }
-
-    if (targetCategories.includes("albums")) {
-      const albumIds = unique((payload.albums || []).map((album) => album.catalogId));
-      report.albums.input = albumIds.length;
-      report.skippedNoCatalogId.albums = (payload.albums || []).length - albumIds.length;
-      await addCatalogItems("albums", albumIds, report, "アルバム", "albums");
-    }
-
-    if (targetCategories.includes("musicVideos")) {
-      const musicVideoIds = unique((payload.musicVideos || []).map((video) => video.catalogId));
-      report.musicVideos.input = musicVideoIds.length;
-      report.skippedNoCatalogId.musicVideos = (payload.musicVideos || []).length - musicVideoIds.length;
-      await addCatalogItems("music-videos", musicVideoIds, report, "ミュージックビデオ", "musicVideos");
-    }
-
-    if (targetCategories.includes("playlists")) {
-      const playlists = payload.playlists || [];
-      const catalogPlaylistIds = unique(
-        playlists
-          .filter((playlist) => playlist.hasCatalog && playlist.catalogId && !shouldRecreatePlaylist(playlist))
-          .map((playlist) => playlist.catalogId)
-      );
-      report.catalogPlaylists.input = catalogPlaylistIds.length;
-      await addCatalogItems("playlists", catalogPlaylistIds, report, "カタログプレイリスト", "catalogPlaylists");
-
-      const recreatablePlaylists = playlists.filter(shouldRecreatePlaylist);
-      report.playlists.input = recreatablePlaylists.length;
-
-      if (recreatablePlaylists.length) {
-        const existingNames = await existingPlaylistNames();
-        for (let index = 0; index < recreatablePlaylists.length; index += 1) {
-          const playlist = recreatablePlaylists[index];
-          const name = playlist.name || "(no name)";
-          const pct = Math.round(((index + 1) / recreatablePlaylists.length) * 100);
-          showStatus(`プレイリスト作成中… ${index + 1}/${recreatablePlaylists.length}\n${name}`, "running", pct);
-
-          if (existingNames.has(normalizeName(name))) {
-            report.playlists.skippedExisting += 1;
-            report.playlistResults.push({ name, status: "skipped-existing" });
-            continue;
-          }
-
-          try {
-            const result = await createPlaylist(playlist);
-            report.playlists.created += 1;
-            report.playlistResults.push({
-              name,
-              status: "created",
-              playlistId: result.playlistId,
-              trackCount: result.trackCount,
-            });
-            existingNames.add(normalizeName(name));
-          } catch (error) {
-            report.playlists.failed += 1;
-            report.playlistResults.push({ name, status: "failed", error: error.message });
-          }
-          await delay(250);
-        }
+      if (!payload || payload.format !== "apple-music-library-export") {
+        throw new Error("apple-music-library-export形式のデータではありません。");
       }
 
-      report.skippedNoCatalogId.playlistTracks = playlists.reduce(
-        (total, playlist) => total + (playlist.tracks || []).filter((track) => !track.catalogId).length,
-        0
-      );
-    }
+      await waitForTokens();
+      const report = {
+        format: "apple-music-library-import-report",
+        version: VERSION,
+        importedAt: null,
+        songs: { input: 0, added: 0, failed: 0 },
+        albums: { input: 0, added: 0, failed: 0 },
+        musicVideos: { input: 0, added: 0, failed: 0 },
+        catalogPlaylists: { input: 0, added: 0, failed: 0 },
+        playlists: { input: 0, created: 0, skippedExisting: 0, failed: 0 },
+        skippedNoCatalogId: {
+          songs: 0,
+          albums: 0,
+          musicVideos: 0,
+          playlistTracks: 0,
+        },
+        playlistResults: [],
+        errors: [],
+      };
 
-    report.importedAt = new Date().toISOString();
-    const fileName = `apple-music-library-import-report-${report.importedAt.replace(/[:.]/g, "-")}.json`;
-    downloadJson(fileName, report);
-    showStatus(
-      `Import完了\nsongs +${report.songs.added} / albums +${report.albums.added} / playlists +${report.playlists.created}`,
-      report.errors.length ? "error" : "done",
-      100
-    );
-    return { ok: true, fileName, report };
+      if (targetCategories.includes("songs")) {
+        const songIds = unique((payload.songs || []).map((song) => song.catalogId));
+        report.songs.input = songIds.length;
+        report.skippedNoCatalogId.songs = (payload.songs || []).length - songIds.length;
+        await addCatalogItems("songs", songIds, report, "曲", "songs");
+      }
+
+      if (targetCategories.includes("albums")) {
+        const albumIds = unique((payload.albums || []).map((album) => album.catalogId));
+        report.albums.input = albumIds.length;
+        report.skippedNoCatalogId.albums = (payload.albums || []).length - albumIds.length;
+        await addCatalogItems("albums", albumIds, report, "アルバム", "albums");
+      }
+
+      if (targetCategories.includes("musicVideos")) {
+        const musicVideoIds = unique((payload.musicVideos || []).map((video) => video.catalogId));
+        report.musicVideos.input = musicVideoIds.length;
+        report.skippedNoCatalogId.musicVideos = (payload.musicVideos || []).length - musicVideoIds.length;
+        await addCatalogItems("music-videos", musicVideoIds, report, "ミュージックビデオ", "musicVideos");
+      }
+
+      if (targetCategories.includes("playlists")) {
+        const playlists = payload.playlists || [];
+        const catalogPlaylistIds = unique(
+          playlists
+            .filter((playlist) => playlist.hasCatalog && playlist.catalogId && !shouldRecreatePlaylist(playlist))
+            .map((playlist) => playlist.catalogId)
+        );
+        report.catalogPlaylists.input = catalogPlaylistIds.length;
+        await addCatalogItems("playlists", catalogPlaylistIds, report, "カタログプレイリスト", "catalogPlaylists");
+
+        const recreatablePlaylists = playlists.filter(shouldRecreatePlaylist);
+        report.playlists.input = recreatablePlaylists.length;
+
+        if (recreatablePlaylists.length) {
+          const existingNames = await existingPlaylistNames();
+          for (let index = 0; index < recreatablePlaylists.length; index += 1) {
+            const playlist = recreatablePlaylists[index];
+            const name = playlist.name || "(no name)";
+            const pct = Math.round(((index + 1) / recreatablePlaylists.length) * 100);
+            showStatus(`プレイリスト作成中… ${index + 1}/${recreatablePlaylists.length}\n${name}`, "running", pct);
+
+            if (existingNames.has(normalizeName(name))) {
+              report.playlists.skippedExisting += 1;
+              report.playlistResults.push({ name, status: "skipped-existing" });
+              continue;
+            }
+
+            try {
+              const result = await createPlaylist(playlist);
+              report.playlists.created += 1;
+              report.playlistResults.push({
+                name,
+                status: "created",
+                playlistId: result.playlistId,
+                trackCount: result.trackCount,
+              });
+              existingNames.add(normalizeName(name));
+            } catch (error) {
+              report.playlists.failed += 1;
+              report.playlistResults.push({ name, status: "failed", error: error.message });
+            }
+            await delay(250);
+          }
+        }
+
+        report.skippedNoCatalogId.playlistTracks = playlists.reduce(
+          (total, playlist) => total + (playlist.tracks || []).filter((track) => !track.catalogId).length,
+          0
+        );
+      }
+
+      report.importedAt = new Date().toISOString();
+      const fileName = `apple-music-library-import-report-${report.importedAt.replace(/[:.]/g, "-")}.json`;
+      downloadJson(fileName, report);
+      showStatus(
+        `Import完了\nsongs +${report.songs.added} / albums +${report.albums.added} / playlists +${report.playlists.created}`,
+        report.errors.length ? "error" : "done",
+        100
+      );
+      return { ok: true, fileName, report };
+    } finally {
+      runningTask = null;
+    }
   };
 
   window.AppleMusicLibraryTransfer = {
     version: VERSION,
+    getState() {
+      return {
+        ok: true,
+        runningTask,
+        payload: window.__appleMusicLibraryCache || null,
+      };
+    },
     async run(action, payload) {
       try {
         if (action === "export") return await exportLibrary(payload);
         if (action === "import") return await importLibrary(payload);
+        if (action === "getState") return this.getState();
         throw new Error(`Unknown action: ${action}`);
       } catch (error) {
         showStatus(`エラー: ${error.message}`, "error");
